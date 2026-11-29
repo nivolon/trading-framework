@@ -145,3 +145,25 @@ def test_rules_refuse_what_cannot_trade(values, message):
 def test_rules_from_a_form_treat_empty_as_none():
     rules = TradeRules.from_dict({"fee_pct": "0.1", "stop_loss_pct": "", "max_bars": "5", "direction": "both"})
     assert (rules.fee_pct, rules.stop_loss_pct, rules.max_bars, rules.direction) == (0.1, None, 5, "both")
+
+
+def test_sortino_counts_only_the_losing_bars_as_risk():
+    from tradingkit.backtest.trades import _sharpe
+    curve = [(i * 3600, v) for i, v in enumerate([100, 101, 103, 102, 106, 108, 107, 111])]
+    sharpe, sortino = _sharpe(curve), _sharpe(curve, downside=True)
+    assert sharpe and sortino and sortino > sharpe
+    assert _sharpe([(i * 3600, 100 + i) for i in range(5)], downside=True) is None
+
+
+def test_the_trades_spread_into_bins_losers_and_winners_apart():
+    from tradingkit.backtest.trades import _distribution
+    d = _distribution([-0.02, -0.01, 0.005, 0.01, 0.03], 4)
+    assert len(d["edges"]) == 5 and d["edges"][0] == -0.02 and d["edges"][-1] == pytest.approx(0.03)
+    assert sum(d["losers"]) == 2 and sum(d["winners"]) == 3
+    assert d["losers"][0] == 2 and d["winners"][-1] == 1
+    assert _distribution([], 4) is None
+
+
+def test_rules_from_a_form_take_every_whole_number_field_as_int():
+    rules = TradeRules.from_dict({"distribution_bins": "12", "curve_points": "500", "max_bars": "7", "fee_pct": "0.1"})
+    assert (rules.distribution_bins, rules.curve_points, rules.max_bars, rules.fee_pct) == (12, 500, 7, 0.1)

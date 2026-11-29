@@ -504,3 +504,22 @@ async def test_coverage_counts_distinct_rows_and_survives_a_reload(db):
     finally:
         await db.drop_coverage(table)
         await db._execute(f"DROP TABLE IF EXISTS {table}")
+
+
+async def test_rows_go_in_as_parquet_and_come_out_as_arrow(db, created_tables):
+    import io
+
+    import polars as pl
+
+    name = f"test_quotes_{uuid.uuid4().hex[:12]}"
+    created_tables.append(name)
+    await db._execute(
+        f"CREATE TABLE {name} (symbol String, time Int64, bid Float64, bid_qty Nullable(Float64))"
+        " ENGINE = MergeTree ORDER BY (symbol, time)", strict=True)
+    rows = pl.DataFrame({"symbol": ["A", "A", "B"], "time": [3, 1, 2], "bid": [1.5, 1.0, 2.0], "bid_qty": [None, 4.0, None]})
+    buffer = io.BytesIO()
+    rows.write_parquet(buffer)
+    await db.insert_parquet(name, buffer.getvalue())
+    out = pl.read_ipc_stream(io.BytesIO(await db.query_arrow(
+        f"SELECT time, bid, bid_qty FROM {name} WHERE symbol = %(s)s ORDER BY time", {"s": "A"})))
+    assert out.to_dicts() == [{"time": 1, "bid": 1.0, "bid_qty": 4.0}, {"time": 3, "bid": 1.5, "bid_qty": None}]

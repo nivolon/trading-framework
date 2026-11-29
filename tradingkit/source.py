@@ -421,6 +421,11 @@ class ScriptSource(DataSource):
         self.params = params
 
     @property
+    def code(self) -> str:
+        """The script's source text."""
+        return self._code
+
+    @property
     def _ast(self) -> Any:
         """Parsed AST of the script, built on demand. Derived state rather than a
         constructor field so it never travels through pickle — tradingkit-runner's

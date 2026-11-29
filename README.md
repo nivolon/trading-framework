@@ -134,8 +134,10 @@ result = ta.rsi(close, 14)
 """, period=14)
 ```
 
-Because this runs via `exec()` with no sandboxing, treat the `code` string with the same
-trust as any other code you run — see [Security model](#security-model).
+Called directly, this runs via `exec()` in your process with no sandboxing: treat the
+`code` string with the same trust as any other code you run. To run code written by other
+people, hand the same objects to `SandboxExecutor` instead — see
+[Security model](#security-model).
 
 ---
 

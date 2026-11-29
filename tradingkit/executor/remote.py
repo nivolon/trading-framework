@@ -92,7 +92,7 @@ class RemoteExecutor(PluginExecutor):
         self._token = token
         self._session: Any = None
 
-    async def call(self, target, kwargs=None, on_request=None, network=False):
+    async def call(self, target, kwargs=None, on_request=None, network=False, timeout_s=None):
         raise NotImplementedError(
             "tradingkit-runner has no call endpoint; use SandboxExecutor to run scripts remotely"
         )

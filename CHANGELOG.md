@@ -7,6 +7,114 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-28
+
+Backtests over several markets on quotes: orders filled against the best bid and ask at
+the latency set, the same signals again at other latencies, and a bot's own orders
+replayed. Collected feeds are shared between connections, and the last place a user's bar
+aggregation ran in the host process now asks the worker.
+
+### Security
+- `DataCollector` asked a bar aggregation script for its spec by running it in the
+  collector's own process, whatever the executor. It now asks the executor's worker
+  (`AggregationScript.spec_for_schema(schema, executor)`), as `fold()` already did, so a
+  user's bar aggregation never runs in the host. `get_agg_spec_for_unit()`, which ran it in
+  process and hid its errors, is removed.
+
+### Added
+- `DataCollector` collects each feed once: connections that write the same rows (same
+  table, exchange, symbol and timeframe) are subscriptions to one worker, which collects
+  from the earliest start any of them asks for and trims rows only when every one of them
+  keeps a limited history, after the longest limit. Removing a connection leaves the feed
+  to the others; `get_status()` gives each connection its feed's progress.
+- `tradingkit.collector.set_feed_exchange(rule)`: the host decides the exchange a
+  connection's rows carry (`rule(conn, source) -> str | None`), which every
+  `connection_storage` call (the collector, aggregations) then uses; a host whose users
+  write their own sources keeps each project's rows apart this way. `ScriptSource.code`
+  is the script's text.
+- Bar backtests report the Sortino ratio (only losing bars count as risk) and the Calmar ratio
+  (return per year over the largest drawdown), and `distribution`: how the trades' returns spread
+  over `TradeRules.distribution_bins` ranges, losers and winners apart.
+- **Backtests of strategies over several markets** (`tradingkit.backtest.simulate_orders`).
+  A strategy reads each market as `Quotes` (best bid and ask, with sizes when known) on
+  one timeline and returns `Orders(when=..., legs=[buy(m, spend=...), buy(m2), sell(m3)])`:
+  on the moments `when` holds, every leg is sent at once at the prices the strategy saw;
+  a leg without an amount trades what the leg before it is expected to give. `Market`
+  names each input's base, quote and fee; `OrderRules` the latency, IOC limit or market
+  orders, starting balances (none: the account holds what the legs need) and the asset
+  results are valued in. Legs fill against the quotes in force once the latency has
+  passed, up to the size at the best price and the balance, each paying its fee. A cycle
+  is valued at mid prices next to what it was expected to make, so what latency and size
+  cost is reported; one cycle is in flight at a time, and the same prices are not traded
+  twice. `quotes_from_trades()` reads quotes from trades for markets whose quotes were not
+  recorded. In scripts: `Quotes`, `Orders`, `buy`, `sell`; `market_inputs()` lists the
+  markets a strategy reads, and `describe()` reports them as inputs of kind `quotes`.
+- A cycle whose legs did not all fill is unwound by default (`OrderRules.unwind`): what it
+  was left holding goes back into `value_in` with market orders one latency later, at the
+  bid or ask with fees, and is listed with the cycle. `simulate_orders_task()` runs a
+  backtest in a worker from Arrow IPC bytes, via `executor.call()`.
+- **Routes and groups of markets.** A strategy over several markets may return several
+  Orders, each with a `score`: with `OrderRules.concurrency="one"` one cycle is in flight
+  and the best scored route takes the moment, with "each" routes trade on their own. A
+  strategy may also choose which markets to trade together, said in one line,
+  `strategy = Strategy(markets=pick, trade=triangle_arbitrage)`: `pick` gets a snapshot
+  of every market given (`Markets`, a list of `MarketInfo`: symbol, base, quote, fee,
+  exchange) once and returns `Groups` of them, and `triangle_arbitrage` runs on each
+  group, its markets filling its market arguments in order, as a bot that picks
+  its triangles or pairs from the exchange's markets at the start does. What makes a
+  group is the script's own code. A market argument may also be `list[Quotes]`, for
+  groups of any size. `bindings()` gives the runs a strategy makes of a set of markets,
+  `groups_task()` the same for a worker. The groups share one account; each runs on its
+  own and only the moments it wants to trade are kept, so many markets fit in memory.
+- **Two clocks.** Quotes may carry `recv_time`, when a bot received them. With
+  `OrderRules.clock="recv"` the strategy decides on what had arrived by each moment,
+  every market at its own feed delay, while orders fill against the exchange's quotes at
+  the decision plus the latency. `Quotes.age` is how long ago each market last changed.
+- `simulate_chunked()` (and `simulate_chunked_task()`, which asks its host for the quotes)
+  trades a strategy, on its markets or the groups it chooses, over any length of time reading the
+  quotes `chunk_s` at a time, with `warmup_s` before each chunk: only a chunk of every
+  market is in memory, and the account carries over, so chunks trade as the whole period
+  does. Quotes are kept as arrays and aligned with numpy, keeping a worker's memory to
+  the data itself.
+- **Windows.** A run of moments a route wants to trade without a break is a window; the
+  result reports each one's lifetime on the decision clock, which is the most latency
+  that could still have caught it, its best score and what became of it (filled,
+  partial, missed, or not tried). `result["windows"]` has the totals, the share of
+  windows open longer than each latency and, column by column, the `windows_reported`
+  best scored with the cycle sent in each and the legs of each way round; every route
+  gets its windows, median and 90th percentile lifetime and windows caught.
+- `OrderRules.latency_sweep_ms` trades the same signals again at each latency given;
+  `result["sweep"]` has each one's result, expected result and fills.
+- `replay_chunked()` (and `replay_chunked_task()`) trades a bot's own cycles instead of a
+  strategy's: each as it was sent, its legs at its prices and amounts, reaching the
+  exchange after the latency, with the same fills, unwinds, results and latency sweep as a
+  backtest. What a bot's very orders would make needs nothing of its rules.
+- **chartword, imported.** Everything a script uses without writing it can be imported
+  from `chartword`, in a part for each kind of script: `chartword.bars` (`Bars`, `Series`,
+  `Signals`, `cross_above`, `cross_below`), `chartword.quotes` (`Quotes`, `Orders`, `buy`,
+  `sell`, `Markets`, `MarketInfo`, `Groups`, `Strategy`) and `chartword` (`ta`, and every
+  name, as before); numpy and math as usual. `CHARTWORD_MODULES` lists the parts. `implicit_names()` lists what a script uses without importing it and
+  `add_chartword_imports()` writes the imports, so a reader sees where each name comes
+  from. Scripts that use them without importing still run.
+- `executor.call(..., timeout_s=)` gives a long task, such as a backtest, more time than
+  the executor's default, up to what the worker host allows.
+- A strategy over several markets run on one chart's bars says it is backtested from its
+  form, instead of failing on a missing input.
+- `tradingkit.archive.fetch(url)`: a file from the internet, such as an exchange's public
+  history archive, for a worker with network access via `executor.call(network=True)`;
+  only http(s), with a size limit. What the file means is left to the application.
+- `ClickHouseManager.query_arrow()` returns a SELECT as Arrow IPC stream bytes and
+  `insert_parquet()` inserts a Parquet file: millions of rows without a Python object each.
+
+### Removed
+- `get_agg_spec_for_unit()`: use `AggregationScript.spec_for_schema(schema, executor)`, which
+  runs the script in the executor's worker (see Security).
+
+### Fixed
+- A TA-Lib indicator by type (`load_indicator_plugin("atr", ...)`) reads the columns the
+  function takes, so ATR, ADX, CCI, MFI, Stochastic and OBV compute; its parameters go to TA-Lib
+  by TA-Lib's names, and one it does not take is named in the error.
+
 ## [0.6.0] - 2026-11-21
 
 Plugins written by other people can run safely: a sandbox executor, plain-value worker

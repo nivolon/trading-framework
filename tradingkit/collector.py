@@ -83,6 +83,18 @@ class ConnectionStorage:
         return {"exchange": self.exchange, "symbol": self.symbol, "timeframe": self.timeframe}
 
 
+#: `fn(conn, source) -> str | None`: the exchange a connection's rows carry, set by the host
+#: with set_feed_exchange; None, or no rule, means the source's file name. A host whose
+#: users write their own sources keeps each project's data apart this way, so one project's
+#: source never writes rows another project reads as its own.
+_feed_exchange: Callable[[dict, DataSource], str | None] | None = None
+
+
+def set_feed_exchange(rule: Callable[[dict, DataSource], str | None] | None) -> None:
+    global _feed_exchange
+    _feed_exchange = rule
+
+
 def connection_config(conn: dict) -> dict:
     config = conn.get("config") or {}
     return json.loads(config) if isinstance(config, str) else dict(config)
@@ -93,7 +105,7 @@ def connection_storage(conn: dict, source: DataSource) -> ConnectionStorage:
     higher timeframes come from aggregation. A stream that declares none is a one-minute
     one, in the source's own timestamp unit. Read from the source's declarations only, so
     a ScriptSource is never executed for this."""
-    exchange = (conn.get("source") or "").replace(".py", "")
+    exchange = (_feed_exchange(conn, source) if _feed_exchange else None) or (conn.get("source") or "").replace(".py", "")
     stream_name = source.resolve_stream(connection_config(conn).get("stream"))
     stream = source.stream_spec(stream_name)
     scale = UNIT_SCALE.get(source.timestamp_unit, 1)
@@ -272,9 +284,12 @@ class _ConnectionWorker:
         schema = dict(zip(df.columns, df.dtypes))
         await self._db.ensure_raw_table(self._table, schema, self._stream.updates)
         if self._agg_script is not None and self._agg_script.is_ch_mv():
-            from tradingkit.schema import DataUnit
-            unit = DataUnit(schema)
-            spec = self._agg_script.get_agg_spec_for_unit(unit)
+            # The script is the user's: it runs in the executor's worker, never here.
+            try:
+                spec = await self._agg_script.spec_for_schema(schema, self._executor)
+            except Exception as e:
+                self._log.warning(f"Bar aggregation skipped: {e}")
+                spec = None
             if spec:
                 for bucket_s in spec.buckets:
                     await self._db.ensure_agg_table(self._table, bucket_s, spec.folds)
@@ -679,15 +694,22 @@ class DataCollector:
             "max_gap_interval": max_gap_interval,
             "stalled_threshold": stalled_threshold,
         }
-        self._workers:      dict[str, _ConnectionWorker] = {}
-        self._worker_tasks: dict[str, asyncio.Task]      = {}
+        #: A feed is the rows of one market a worker collects: connections of several
+        #: projects that write the same rows (same table, exchange, symbol, timeframe)
+        #: are subscriptions to one feed, collected once.
+        self._feeds:        dict[tuple, dict[str, dict]] = {}   # feed -> {connection name: connection}
+        self._feed_of:      dict[str, tuple]             = {}   # connection name -> feed
+        self._workers:      dict[tuple, _ConnectionWorker] = {}
+        self._worker_tasks: dict[tuple, asyncio.Task]      = {}
+        self._running:      dict[tuple, tuple]             = {}  # feed -> what its worker runs with
 
     async def start(self) -> None:
         await self._db.ensure_connections_table()
-        connections = await self._db.list_connections()
-        for conn in connections:
+        for conn in await self._db.list_connections():
             if conn.get("enabled"):
-                await self._start_connection(conn)
+                await self._attach(conn, restart=False)
+        for feed in list(self._feeds):
+            await self._restart_feed(feed)
 
     async def stop(self) -> None:
         for worker in self._workers.values():
@@ -699,43 +721,35 @@ class DataCollector:
             await asyncio.gather(*self._worker_tasks.values(), return_exceptions=True)
         self._workers.clear()
         self._worker_tasks.clear()
+        self._running.clear()
         logger.info("DataCollector stopped")
 
     async def add_connection(self, conn: dict) -> None:
-        """Persist to ClickHouse and hot-start a worker."""
+        """Persist to ClickHouse and collect it: a new feed, or one more subscription to a
+        feed already collected."""
         await self._db.upsert_connection(conn)
         if conn.get("enabled", True):
-            await self._start_connection(conn)
+            await self._attach(conn)
 
     async def update_connection(self, name: str, updates: dict) -> None:
-        """Update config in ClickHouse and restart the worker."""
-        if name in self._workers:
-            await self._workers[name].stop()
-            del self._workers[name]
-        if name in self._worker_tasks:
-            del self._worker_tasks[name]
+        """Update config in ClickHouse and collect with it."""
+        await self._detach(name)
         connections = await self._db.list_connections()
         conn = next((c for c in connections if c["name"] == name), None)
         if conn:
             conn.update(updates)
             await self._db.upsert_connection(conn)
             if conn.get("enabled"):
-                await self._start_connection(conn)
+                await self._attach(conn)
 
     async def remove_connection(self, name: str) -> None:
-        """Stop worker and delete from ClickHouse."""
-        if name in self._workers:
-            await self._workers[name].stop()
-            del self._workers[name]
-        if name in self._worker_tasks:
-            task = self._worker_tasks.pop(name)
-            if not task.done():
-                task.cancel()
+        """Delete from ClickHouse; its feed goes on while another connection subscribes to it."""
+        await self._detach(name)
         await self._db.delete_connection(name)
 
     def get_status(self) -> dict[str, dict]:
-        """Return progress dict for all workers."""
-        return {name: worker.progress for name, worker in self._workers.items()}
+        """Progress of each connection: its feed's."""
+        return {name: self._workers[feed].progress for name, feed in self._feed_of.items() if feed in self._workers}
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -744,18 +758,81 @@ class DataCollector:
     async def __aexit__(self, *_: object) -> None:
         await self.stop()
 
-    async def _start_connection(self, conn: dict) -> None:
-        name = conn["name"]
-        try:
-            code = await self._db.get_plugin_code(
-                conn.get("project", "default"), "source", conn["source"]
-            )
-            if not code:
-                logger.error(f"Source script not found: project={conn.get('project')} source={conn['source']}")
-                return
+    # -- Feeds -----------------------------------------------------------------
 
-            config = json.loads(conn.get("config", "{}")) if isinstance(conn.get("config"), str) \
-                     else conn.get("config", {})
+    async def _attach(self, conn: dict, restart: bool = True) -> None:
+        name = conn["name"]
+        code = await self._db.get_plugin_code(conn.get("project", "default"), "source", conn["source"])
+        if not code:
+            logger.error(f"Source script not found: project={conn.get('project')} source={conn['source']}")
+            return
+        try:
+            storage = connection_storage(conn, ScriptSource(code=code, config=connection_config(conn)))
+        except Exception as e:
+            logger.error(f"DataCollector: failed to start {name}: {e}")
+            return
+        aggregation = (conn.get("aggregation") or "").strip()
+        feed = (storage.table, storage.exchange, storage.symbol, storage.timeframe,
+                aggregation, conn.get("project", "") if aggregation else "")
+        self._feeds.setdefault(feed, {})[name] = {**conn, "_code": code}
+        self._feed_of[name] = feed
+        if restart:
+            await self._restart_feed(feed)
+
+    async def _detach(self, name: str) -> None:
+        feed = self._feed_of.pop(name, None)
+        if feed is None:
+            return
+        group = self._feeds.get(feed, {})
+        group.pop(name, None)
+        if group:
+            await self._restart_feed(feed)
+        else:
+            self._feeds.pop(feed, None)
+            await self._stop_feed(feed)
+
+    @staticmethod
+    def _effective(group: dict[str, dict]) -> dict:
+        """What a feed's worker runs with: the earliest history any subscription asks for,
+        and rows kept as long as the longest-keeping one wants them (all of them unless every
+        subscription limits it), so no subscription deletes rows another reads."""
+        names = sorted(group)
+        conn = dict(group[names[0]])
+        starts = [c["start_date"] for c in group.values() if c.get("start_date")]
+        conn["start_date"] = min(starts) if starts else ""
+        keeps = [float(connection_config(c).get("keep_days") or 0) for c in group.values()]
+        config = connection_config(conn)
+        if all(keeps):
+            config["keep_days"] = max(keeps)
+        else:
+            config.pop("keep_days", None)
+        conn["config"] = config
+        conn["name"] = names[0] if len(names) == 1 else f"{names[0]}+{len(names) - 1}"
+        return conn
+
+    async def _restart_feed(self, feed: tuple) -> None:
+        conn = self._effective(self._feeds[feed])
+        running = (conn["start_date"], json.dumps(conn["config"], sort_keys=True, default=str))
+        if feed in self._workers and self._running.get(feed) == running:
+            return
+        await self._stop_feed(feed)
+        await self._start_worker(feed, conn)
+        self._running[feed] = running
+
+    async def _stop_feed(self, feed: tuple) -> None:
+        self._running.pop(feed, None)
+        worker = self._workers.pop(feed, None)
+        if worker:
+            await worker.stop()
+        task = self._worker_tasks.pop(feed, None)
+        if task and not task.done():
+            task.cancel()
+
+    async def _start_worker(self, feed: tuple, conn: dict) -> None:
+        name = conn["name"]
+        code = conn.pop("_code")
+        try:
+            config = connection_config(conn)
             # The connection's start date is the source's to read too, so it can fetch the
             # history the collector will ask for in parts at once.
             if conn.get("start_date"):
@@ -781,12 +858,11 @@ class DataCollector:
             worker = _ConnectionWorker(
                 conn, self._db, source, self._live_feed, agg_script, **self._timing
             )
-            self._workers[name] = worker
-            task = asyncio.create_task(worker.run(), name=f"worker-{name}")
-            self._worker_tasks[name] = task
+            self._workers[feed] = worker
+            self._worker_tasks[feed] = asyncio.create_task(worker.run(), name=f"worker-{name}")
             logger.info(f"DataCollector: started worker for {name} ({conn['symbol']} {conn['timeframe']})")
         except Exception as e:
             logger.error(f"DataCollector: failed to start {name}: {e}")
 
 
-__all__ = ["ConnectionStorage", "DataCollector", "connection_config", "connection_storage"]
+__all__ = ["ConnectionStorage", "DataCollector", "connection_config", "connection_storage", "set_feed_exchange"]

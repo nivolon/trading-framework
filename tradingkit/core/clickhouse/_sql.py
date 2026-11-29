@@ -19,6 +19,7 @@ import inspect
 import logging
 import re
 from typing import Any
+from urllib.parse import quote as _quote
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,29 @@ class _SqlMixin:
             if strict:
                 raise ClickHouseQueryError(str(e)) from e
             return []
+
+    async def query_arrow(self, sql: str, params: dict | None = None) -> bytes:
+        """A SELECT's rows as Arrow IPC stream bytes: millions of rows without a Python
+        object each. polars.read_ipc_stream() reads them. Raises ClickHouseQueryError."""
+        import aiohttp as _aiohttp
+        url = f"http://{self.host}:{self.http_port}/?database={self.database}"
+        body = (self._interpolate(sql, params) + " FORMAT ArrowStream").encode()
+        headers = {"Authorization": _basic_auth_header(self.user, self.password)}
+        async with _aiohttp.ClientSession() as sess, sess.post(url, data=body, headers=headers) as resp:
+            if resp.status != 200:
+                raise ClickHouseQueryError((await resp.text()).strip())
+            return await resp.read()
+
+    @_validates_identifiers("table")
+    async def insert_parquet(self, table: str, data: bytes) -> None:
+        """Insert a Parquet file's rows; its column names are the table's."""
+        import aiohttp as _aiohttp
+        query = f"INSERT INTO {table} FORMAT Parquet"
+        url = f"http://{self.host}:{self.http_port}/?database={self.database}&query={_quote(query)}"
+        headers = {"Authorization": _basic_auth_header(self.user, self.password)}
+        async with _aiohttp.ClientSession() as sess, sess.post(url, data=data, headers=headers) as resp:
+            if resp.status != 200:
+                raise ClickHouseQueryError((await resp.text()).strip())
 
     @_validates_identifiers("table")
     async def _bulk_insert(self, table: str, columns: list[str], rows: list[tuple]) -> None:

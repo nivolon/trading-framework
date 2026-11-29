@@ -40,6 +40,11 @@ def run_strategy_script(
     close = column("close")
     ts = np.array([int(c["timestamp"]) for c in candles], dtype=np.int64)
     if is_function_script(code):
+        from tradingkit.script_api import market_inputs
+        if market_inputs(code):
+            from tradingkit.core.script_errors import ScriptError
+            raise ScriptError("This strategy trades several markets' quotes, not one chart's bars: "
+                              "backtest it from its form")
         columns = {"timestamp": ts, "open": column("open"), "high": column("high"),
                    "low": column("low"), "close": close, "volume": column("volume")}
         return [

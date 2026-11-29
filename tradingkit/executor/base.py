@@ -134,10 +134,12 @@ class PluginExecutor(ABC):
         kwargs: dict | None = None,
         on_request: Callable[[dict], Awaitable[Any]] | None = None,
         network: bool = False,
+        timeout_s: float | None = None,
     ) -> Any:
         """Run a trusted function, `module:function`, and return its result. Default: in
         this process on a thread; worker-based executors run it in a worker instead.
-        `on_request` answers what the function asks for through its `host` argument."""
+        `on_request` answers what the function asks for through its `host` argument;
+        `timeout_s` gives a long task, such as a backtest, more time than the default."""
         import asyncio
         import importlib
         import inspect

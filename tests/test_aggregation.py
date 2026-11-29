@@ -60,10 +60,39 @@ def test_ch_mv_script_detection():
     assert s.get_source_table() == "candles"
 
 
-def test_get_agg_spec_for_unit_calls_aggregation_fn():
-    s = AggregationScript(CH_MV_SCRIPT)
-    result = s.get_agg_spec_for_unit(unit=object())
-    assert result is None  # the fixture script's aggregation() returns None
+BARS_SCRIPT = """
+def aggregation(unit):
+    from tradingkit.schema import AggSpec
+    return AggSpec(buckets=[60, 3600], folds=[unit.close.last().alias("close")])
+"""
+
+
+class _Worker:
+    """An executor that records what it is asked to run, and runs it as a worker would."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def call(self, function, args, **_):
+        from tradingkit import aggregation
+        self.calls.append(function)
+        return getattr(aggregation, function.split(":")[1])(**args)
+
+
+@pytest.mark.asyncio
+async def test_a_bar_script_runs_in_the_executor_s_worker_when_there_is_one():
+    import polars as pl
+    worker = _Worker()
+    spec = await AggregationScript(BARS_SCRIPT).spec_for_schema({"close": pl.Float64}, worker)
+    assert worker.calls == ["tradingkit.aggregation:describe_aggregation_spec"]
+    assert spec.buckets == [60, 3600]
+
+
+@pytest.mark.asyncio
+async def test_a_bar_script_runs_here_only_without_an_executor():
+    import polars as pl
+    spec = await AggregationScript(BARS_SCRIPT).spec_for_schema({"close": pl.Float64})
+    assert spec.buckets == [60, 3600]
 
 
 def test_malformed_script_is_not_ch_mv():

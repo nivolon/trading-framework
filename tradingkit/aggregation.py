@@ -1056,14 +1056,9 @@ class AggregationScript:
     def get_source_table(self) -> str | None:
         return self._ast.get_literal("SOURCE_TABLE")
 
-    def get_agg_spec_for_unit(self, unit: Any) -> Any | None:
-        try:
-            return self.spec_for_unit(unit)
-        except Exception:
-            return None
-
     def spec_for_unit(self, unit: Any) -> Any:
-        """The AggSpec the script returns for `unit`; raises when the script is broken."""
+        """The AggSpec the script returns for `unit`, by running the script in this process:
+        for code you trust. spec_for_schema() runs it in an executor's worker instead."""
         from tradingkit.schema import AggSpec
         ns: dict = {}
         exec(compile(self._code, "<aggregation_script>", "exec"), ns)  # noqa: S102
@@ -1074,21 +1069,26 @@ class AggregationScript:
             raise TypeError(f"aggregation(unit) must return AggSpec, got {type(spec).__name__}")
         return spec
 
-    async def spec_for_table(self, db: Any, executor: Any = None) -> tuple[str, Any]:
-        """The source table and the AggSpec built from that table's columns. With an
-        executor, the script runs in one of its workers rather than in this process."""
+    async def spec_for_schema(self, schema: dict[str, Any], executor: Any = None) -> Any:
+        """The AggSpec built from a table's columns. With an executor, the script runs in
+        one of its workers rather than in this process."""
         from tradingkit.schema import AggSpec, DataUnit
-        table = self.get_source_table() or "candles"
-        schema = await db.get_table_schema(table)
-        if not schema:
-            raise ValueError(f"Source table {table!r} does not exist yet")
         if executor is None:
-            return table, self.spec_for_unit(DataUnit(schema))
+            return self.spec_for_unit(DataUnit(schema))
         described = await executor.call(
             "tradingkit.aggregation:describe_aggregation_spec",
             {"code": self._code, "schema": {col: str(dtype) for col, dtype in schema.items()}},
         )
-        return table, AggSpec.from_plain(described)
+        return AggSpec.from_plain(described)
+
+    async def spec_for_table(self, db: Any, executor: Any = None) -> tuple[str, Any]:
+        """The source table and the AggSpec built from that table's columns. With an
+        executor, the script runs in one of its workers rather than in this process."""
+        table = self.get_source_table() or "candles"
+        schema = await db.get_table_schema(table)
+        if not schema:
+            raise ValueError(f"Source table {table!r} does not exist yet")
+        return table, await self.spec_for_schema(schema, executor)
 
     async def fold(
         self,

@@ -323,14 +323,42 @@ class _TalibIndicator(Indicator):
         self._extra = extra
 
     def compute(self, ctx: IndicatorContext) -> np.ndarray:
-        src = getattr(ctx.np, self._talib_source, ctx.np.close)
-        result = getattr(ctx.ta, self._type_name)(src, length=self._talib_period, **self._extra)
+        if self._type_name in _TA._primitives:
+            src = getattr(ctx.np, self._talib_source, ctx.np.close)
+            result = _TA._primitives[self._type_name](src, length=self._talib_period, **self._extra)
+        else:
+            result = _call_talib(ctx, self._type_name, self._talib_period, self._talib_source, self._extra)
         if isinstance(result, tuple):
             return np.asarray(result[0], dtype=np.float64)
         return np.asarray(result, dtype=np.float64)
 
     def required_periods(self) -> int:
         return self._talib_period
+
+
+def _call_talib(ctx: IndicatorContext, name: str, period: int, source: str, params: dict) -> Any:
+    """Calls a TA-Lib function with the columns it reads (high, low and close for ATR; the
+    `source` column where it reads one price) and `params` by their TA-Lib names; `period`
+    is its timeperiod unless given."""
+    import talib
+    from talib import abstract
+    try:
+        info = abstract.Function(name.upper()).info
+    except Exception:
+        raise AttributeError(f"'{name}' not found in primitives or TA-Lib") from None
+    arrays = []
+    for key, columns in info["input_names"].items():
+        for column in columns if isinstance(columns, list) else [columns]:
+            arrays.append(np.asarray(getattr(ctx.np, source if key == "price" else column), dtype=np.float64))
+    defaults = dict(info["parameters"])
+    unknown = sorted(set(params) - set(defaults))
+    if unknown:
+        raise ValueError(f"{name} has no parameter {', '.join(unknown)}; "
+                         f"it takes {', '.join(defaults) or 'none'}")
+    kwargs = {key: type(defaults[key])(value) for key, value in params.items()}
+    if "timeperiod" in defaults and "timeperiod" not in kwargs:
+        kwargs["timeperiod"] = int(period)
+    return getattr(talib, name.upper())(*arrays, **kwargs)
 
 
 def _make_talib_indicator(

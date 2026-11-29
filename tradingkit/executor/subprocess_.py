@@ -179,13 +179,15 @@ class SubprocessExecutor(PluginExecutor):
         kwargs: dict | None = None,
         on_request: Callable[[dict], Awaitable[Any]] | None = None,
         network: bool = False,
+        timeout_s: float | None = None,
     ) -> Any:
         """Run a trusted function, `module:function`, in a worker and return its plain
         result. Plugin code it executes stays out of this process; `on_request` answers
-        the data requests the function makes through its `host` argument."""
+        the data requests the function makes through its `host` argument; `timeout_s`
+        gives it more time than the default, up to what the worker host allows."""
         result = await self._run_in_subprocess(
             {"task": "call", "target": target, "kwargs": kwargs or {}},
-            on_request=on_request, network=network,
+            on_request=on_request, network=network, timeout_s=timeout_s,
         )
         if "error" in result:
             raise RuntimeError(result["error"])
@@ -199,11 +201,11 @@ class SubprocessExecutor(PluginExecutor):
         from tradingkit.executor.source_worker import WorkerSourceSession
         return WorkerSourceSession(source, lambda: self._open("session", network=True))
 
-    async def _open(self, worker: str, network: bool = False) -> Channel:
+    async def _open(self, worker: str, network: bool = False, timeout_s: float | None = None) -> Channel:
         """A fresh worker process: "task" runs one payload, "session" holds a plugin."""
         from tradingkit.executor.source_worker import worker_env
         if worker == "task":
-            args = [f"--memory-mb={self._max_memory_mb}", f"--cpu-s={self._timeout_s}"]
+            args = [f"--memory-mb={self._max_memory_mb}", f"--cpu-s={int(timeout_s or self._timeout_s)}"]
             return await spawn_local(_WORKER_SCRIPT, args, worker_env())
         return await spawn_local(_SESSION_SCRIPT, [f"--memory-mb={self._max_memory_mb}"], worker_env())
 
@@ -212,13 +214,14 @@ class SubprocessExecutor(PluginExecutor):
         payload: dict,
         on_request: Callable[[dict], Awaitable[Any]] | None = None,
         network: bool = False,
+        timeout_s: float | None = None,
     ) -> dict:
         sem = self._semaphore or asyncio.Semaphore(self._max_workers)
         async with sem:
-            channel = await self._open("task", network=network or payload.get("task") == "source")
+            channel = await self._open("task", network=network or payload.get("task") == "source", timeout_s=timeout_s)
             try:
                 return await asyncio.wait_for(
-                    self._exchange(channel, payload, on_request), timeout=self._timeout_s,
+                    self._exchange(channel, payload, on_request), timeout=timeout_s or self._timeout_s,
                 )
             finally:
                 await channel.close()

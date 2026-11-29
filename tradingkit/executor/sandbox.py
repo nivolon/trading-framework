@@ -40,10 +40,10 @@ class SandboxExecutor(SubprocessExecutor):
                     raise RuntimeError(f"Sandbox spawner socket {path} did not appear")
                 await asyncio.sleep(0.2)
 
-    async def _open(self, worker: str, network: bool = False) -> Channel:
+    async def _open(self, worker: str, network: bool = False, timeout_s: float | None = None) -> Channel:
         header = {"worker": worker, "memory_mb": self._max_memory_mb}
         if worker == "task":
-            header["cpu_s"] = self._timeout_s
+            header["cpu_s"] = int(timeout_s or self._timeout_s)
         return await spawn_sandboxed(self._network_socket if network else self._compute_socket, header)
 
 

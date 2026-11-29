@@ -201,3 +201,79 @@ def test_project_imports_are_read_without_running():
 def test_a_signature_is_not_reported_as_a_mistake():
     assert param_problems(EMA) == []
     assert param_problems(STRATEGY) == []
+
+
+PICKS = '''
+from chartword import Groups, Markets, Orders, Quotes, Strategy, buy, sell
+
+
+def pick(markets: Markets, start: str = "USDT", depth: int = 3) -> Groups:
+    return [[m for m in markets if start in (m.base, m.quote)][:depth]]
+
+
+def trade(a: Quotes, b: Quotes, c: Quotes, size: float = 1000.0) -> Orders:
+    return Orders(when=a.bid > 0, legs=[buy(a, spend=size), sell(b)])
+
+
+strategy = Strategy(markets=pick, trade=trade)
+'''
+
+
+def test_without_the_strategy_line_no_function_chooses_markets():
+    from tradingkit.script_api import entry_name, picker_name
+    plain = PICKS.replace("strategy = Strategy(markets=pick, trade=trade)", "")
+    assert picker_name(plain) is None and entry_name(plain) == "trade"
+
+
+def test_the_strategy_line_says_which_function_trades_wherever_it_is():
+    from tradingkit.script_api import entry_name
+    moved = PICKS.replace("def pick(", "def _unused():\n    pass\n\n\ndef pick(") + "\n\ndef helper(x: float = 1.0) -> float:\n    return x\n"
+    assert entry_name(moved) == "trade"
+
+
+def test_the_function_choosing_markets_is_not_the_one_that_runs():
+    from tradingkit.script_api import describe, entry_name, market_inputs, picker_name
+    assert entry_name(PICKS) == "trade" and picker_name(PICKS) == "pick"
+    assert market_inputs(PICKS) == ["a", "b", "c"]
+    assert describe(PICKS)["picks"] == "pick"
+
+
+def test_the_choosing_function_s_parameters_are_the_strategy_s_too():
+    from tradingkit.script_api import function_params
+    params = function_params(PICKS)
+    assert set(params) == {"size", "start", "depth"} and params["start"]["default"] == "USDT"
+
+
+def test_the_choosing_function_gets_the_markets_and_names_them_back():
+    from tradingkit.script_api import MarketInfo, call_pick
+    markets = [MarketInfo("k1", "BTCUSDT", "BTC", "USDT"), MarketInfo("k2", "ETHBTC", "ETH", "BTC"),
+               MarketInfo("k3", "ETHUSDT", "ETH", "USDT")]
+    assert call_pick(PICKS, markets, {}) == [["k1", "k3"]]
+    assert call_pick(PICKS, markets, {"start": "BTC", "depth": 1}) == [["k1"]]
+
+
+def test_each_part_of_chartword_gives_what_its_kind_of_script_uses():
+    from tradingkit.script_api import call_strategy
+    code = '''
+from chartword.bars import Bars, Signals, cross_above
+
+
+def s(bars: Bars, level: float = 1.5) -> Signals:
+    return Signals(buy=cross_above(bars.close, level))
+'''
+    cols = {c: np.linspace(1, 2, 50) for c in ("open", "high", "low", "close", "volume")}
+    assert len(call_strategy(code, cols, {})) == 1
+    with pytest.raises(ScriptError, match="buy"):
+        call_strategy(code.replace("from chartword.bars import Bars, Signals, cross_above",
+                                   "from chartword.bars import Bars, Signals, cross_above, buy"), cols, {})
+
+
+def test_imports_are_written_from_the_part_each_name_belongs_to():
+    from tradingkit.script_api import add_chartword_imports, implicit_names
+    code = "def s(bars: Bars) -> Signals:\n    return Signals(buy=cross_above(np.diff(bars.close, prepend=0), 0) & (ta.rsi(bars.close) > 50))\n"
+    written = add_chartword_imports(code)
+    assert written.splitlines()[:3] == ["import numpy as np", "from chartword.bars import Bars, Signals, cross_above",
+                                        "from chartword import ta"]
+    assert implicit_names(written) == []
+    quotes = "from chartword.quotes import Orders\n\ndef q(a: Quotes) -> Orders:\n    return Orders(when=a.bid > 0, legs=[buy(a, spend=1)])\n"
+    assert add_chartword_imports(quotes).splitlines()[0] == "from chartword.quotes import Orders, Quotes, buy"

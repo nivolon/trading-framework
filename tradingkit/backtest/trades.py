@@ -51,6 +51,8 @@ class TradeRules:
     max_bars: int | None = None
     #: The equity curve in the report is thinned to about this many points.
     curve_points: int = 2000
+    #: Bins of the distribution of trade returns.
+    distribution_bins: int = 20
 
     def __post_init__(self) -> None:
         if self.direction not in DIRECTIONS:
@@ -96,7 +98,7 @@ class TradeRules:
                 continue
             kind = str(known[name].type)
             try:
-                if name in ("max_bars", "curve_points"):
+                if "int" in kind:
                     parsed[name] = int(value)
                 elif "float" in kind:
                     parsed[name] = float(value)
@@ -270,6 +272,7 @@ def simulate_trades(
         "trades": account.trades,
         "open_trade": open_trade,
         "curve": _thin(curve, rules.curve_points),
+        "distribution": _distribution([t["return"] for t in account.trades], rules.distribution_bins),
         "monthly": _monthly(curve, rules.initial_capital),
     }
 
@@ -289,6 +292,7 @@ def _stats(
     reasons: dict[str, int] = {}
     for t in trades:
         reasons[t["exit_reason"]] = reasons.get(t["exit_reason"], 0) + 1
+    annual = (final / rules.initial_capital) ** (1 / years) - 1 if years >= 1 / 12 and final > 0 else None
     return {
         "bars": len(bars),
         "start": curve[0][0] if curve else None,
@@ -296,7 +300,7 @@ def _stats(
         "initial_capital": rules.initial_capital,
         "final_equity": final,
         "net_return": final / rules.initial_capital - 1,
-        "annual_return": (final / rules.initial_capital) ** (1 / years) - 1 if years >= 1 / 12 and final > 0 else None,
+        "annual_return": annual,
         "buy_and_hold": float(bars[-1]["close"]) / first_close - 1 if bars and first_close else None,
         "trades": len(trades),
         "win_rate": len(wins) / len(trades) if trades else None,
@@ -311,22 +315,40 @@ def _stats(
         "exposure": in_market / len(bars) if bars else 0.0,
         "fees": account.fees,
         "sharpe": _sharpe(curve),
+        "sortino": _sharpe(curve, downside=True),
+        "calmar": annual / max_drawdown if annual is not None and max_drawdown else None,
         "exit_reasons": reasons,
     }
 
 
-def _sharpe(curve: list[tuple[int, float]]) -> float | None:
-    """Annualized Sharpe ratio of the per-bar returns, with no risk-free rate."""
+def _sharpe(curve: list[tuple[int, float]], downside: bool = False) -> float | None:
+    """Annualized Sharpe ratio of the per-bar returns, with no risk-free rate; with
+    `downside`, the Sortino ratio: only the bars that lost count as risk."""
     if len(curve) < 3:
         return None
     returns = [b / a - 1 for (_, a), (_, b) in itertools.pairwise(curve) if a > 0]
     if len(returns) < 2:
         return None
-    sd = statistics.pstdev(returns)
+    sd = (math.sqrt(statistics.fmean(min(r, 0.0) ** 2 for r in returns)) if downside
+          else statistics.pstdev(returns))
     if not sd:
         return None
     step = statistics.median(b - a for (a, _), (b, _) in itertools.pairwise(curve))
     return statistics.fmean(returns) / sd * math.sqrt(_SECONDS_PER_YEAR / step) if step > 0 else None
+
+
+def _distribution(returns: list[float], bins: int) -> dict[str, Any] | None:
+    """How the trades' returns spread: `bins` equal ranges from the worst to the best, and
+    how many trades fell in each, losers and winners apart."""
+    if not returns:
+        return None
+    low, high = min(returns), max(returns)
+    width = (high - low) / bins if high > low else 1.0
+    losers, winners = [0] * bins, [0] * bins
+    for r in returns:
+        i = min(bins - 1, int((r - low) / width)) if high > low else 0
+        (winners if r > 0 else losers)[i] += 1
+    return {"edges": [low + k * width for k in range(bins + 1)], "losers": losers, "winners": winners}
 
 
 def _thin(curve: list[tuple[int, float]], points: int) -> list[list[float]]:

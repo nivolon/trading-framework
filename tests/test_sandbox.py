@@ -1,6 +1,7 @@
 """Worker isolation: output decoding, host data requests and the sandbox spawner."""
 from __future__ import annotations
 
+import asyncio
 import os
 import pickle
 import subprocess
@@ -80,6 +81,10 @@ def helper_module(tmp_path, monkeypatch):
         def spin():
             while True:
                 pass
+
+        def nap(seconds):
+            time.sleep(seconds)
+            return "awake"
     """))
     monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.getenv('PYTHONPATH', '')}")
     return tmp_path
@@ -94,6 +99,13 @@ async def test_call_answers_data_requests_from_the_worker(helper_module):
         "sandbox_helpers:double_rows", {"n": 3}, on_request=serve,
     )
     assert result == [2, 4, 6]
+
+
+async def test_a_long_task_can_ask_for_more_time_than_the_default(helper_module):
+    executor = SubprocessExecutor(timeout_s=1)
+    with pytest.raises(asyncio.TimeoutError):
+        await executor.call("sandbox_helpers:nap", {"seconds": 2})
+    assert await executor.call("sandbox_helpers:nap", {"seconds": 2}, timeout_s=10) == "awake"
 
 
 async def test_call_without_a_data_handler_reports_it(helper_module):
