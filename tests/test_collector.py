@@ -510,6 +510,33 @@ async def test_a_source_cannot_write_to_a_table_the_host_forbids():
     assert stored == 0 and db.inserted == []
 
 
+async def test_backfill_drops_derived_data_once_from_the_earliest_batch():
+    """Each batch dropped every derived bar after it, with a mutation that waited for its
+    end: a long history spent most of its time on drops, one after another."""
+    class InvalidatingDb(FakeDb):
+        def __init__(self):
+            super().__init__()
+            self.invalidated: list[tuple] = []
+
+        async def invalidate_derived(self, exchange, symbol, start_ts, base_timeframe):
+            self.invalidated.append((symbol, start_ts, base_timeframe))
+
+    source = ScriptSource(code=(
+        "class S(DataSource):\n"
+        "    streams = {'candles': Stream(table='candles', step=60)}\n"
+        "    async def history(self, stream, symbol, start_ts, end_ts, limit):\n"
+        "        return [{'timestamp': start_ts, 'close': 1.0}]\n"
+    ))
+    db = InvalidatingDb()
+    worker = _ConnectionWorker(_make_conn(start_date="2026-01-01", config='{"batch_size": 10}'),
+                               db=db, source=source, executor=FakeExecutor())
+    start = worker._parse_start_ts()
+    worker._safe_end = lambda: start + 3600
+    await worker._backfill()
+    assert worker.progress["total_batches"] > 1
+    assert db.invalidated == [("BTC_USDT", start, "1m")]
+
+
 async def test_history_that_fails_outright_is_an_error_not_live():
     """An unknown symbol fails every history request, and its live stream may connect and
     then stay silent: the connection reported "streaming" with nothing in it."""

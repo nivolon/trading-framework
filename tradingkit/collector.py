@@ -322,15 +322,26 @@ class _ConnectionWorker:
 
         sem  = asyncio.Semaphore(self._concurrency)
         lock = asyncio.Lock()
+        # Derived bars and indicator values are dropped once, from the earliest batch that
+        # stored rows: per batch, each drop rewrote everything after it, and they queued.
+        stored_from: list[int] = []
 
         async def _run(bn, bs, be):
             async with sem:
-                n = await self._fetch_and_store(bs, be, bn, total)
+                n = await self._fetch_and_store(bs, be, bn, total, invalidate=False)
                 async with lock:
                     self.progress["done_batches"] += 1
                     self.progress["total_stored"] += n
+                    if n:
+                        stored_from.append(bs)
 
-        await asyncio.gather(*[_run(*b) for b in batches])
+        try:
+            await asyncio.gather(*[_run(*b) for b in batches])
+        finally:
+            if stored_from and self._table == "candles":
+                await self._db.invalidate_derived(
+                    self._exchange, self._symbol, min(stored_from), self._timeframe,
+                )
         # History that failed outright (an unknown symbol, say) is an error, not "live": a
         # live stream for such a symbol may connect and then never send a row.
         if total and not self.progress["total_stored"] and self.progress["error"]:
@@ -570,7 +581,7 @@ class _ConnectionWorker:
     # ------------------------------------------------------------------ #
 
     async def _fetch_and_store(
-        self, start_ts: int, end_ts: int, batch_num: int, total: int
+        self, start_ts: int, end_ts: int, batch_num: int, total: int, invalidate: bool = True,
     ) -> int:
         if await self._batch_complete(start_ts, end_ts):
             return 0
@@ -587,7 +598,7 @@ class _ConnectionWorker:
                 self._table, df, self._exchange, self._symbol, self._timeframe
             )
             await self._db.flush()
-            if self._table == "candles":
+            if invalidate and self._table == "candles":
                 await self._db.invalidate_derived(self._exchange, self._symbol, start_ts, self._timeframe)
             if total > 1:
                 self._log.debug(
